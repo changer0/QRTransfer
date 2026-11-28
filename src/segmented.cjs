@@ -25,6 +25,7 @@ function unpackBlock(bytes,size){
   return Buffer.from(inflateSync(bytes.subarray(1),{out:new Uint8Array(size+1)}));
 }
 const wrap=(id,i,p)=>('QRT2:'+id+':'+i+':'+p).toUpperCase();
+const blockHash=(id,i,bytes)=>('QRT2HASH:'+id+':'+i+':'+hash(bytes)).toUpperCase();
 const REPAIR_BATCH=12;
 function ranges(numbers){
   const out=[];
@@ -69,9 +70,10 @@ async function createSender(blob,name,kind='file',onHash=()=>{},options={}){
   }
   const meta={v:2,name:safeName(name),kind,size:blob.size,block:BLOCK_BYTES,sha256:digest.digest('hex')};
   if(options.compress)meta.codec='deflate-block-v1';
+  if(options.integrity)meta.integrity='sha256-block-v1';
   if(fragment!==FRAGMENT)meta.fragment=fragment;
   const manifest=Buffer.from(JSON.stringify(meta),'utf8'), id=hash(manifest).slice(0,24);
-  let index=1,cycle=0,manifestQueue=[],current=null,sent=0,parity=null,limit=0,roundSignals=0;
+  let index=1,cycle=0,manifestQueue=[],current=null,sent=0,parity=null,limit=0,roundSignals=0,currentHash=null;
   function manifestFrames(){
     const enc=encoder(manifest);
     return Array.from({length:enc.fragmentsLength===1?1:enc.fragmentsLength+2},()=>wrap(id,0,enc.nextPart()));
@@ -84,6 +86,7 @@ async function createSender(blob,name,kind='file',onHash=()=>{},options={}){
       const enc=encoder(options.compress?packBlock(raw):raw,fragment);
       const count=enc.fragmentsLength;
       if(wanted&&[...wanted].some(n=>n>count))throw Error('分块 '+block+' 的帧编号越界');
+      if(meta.integrity)frames.push(blockHash(id,block,raw));
       for(let n=1;n<=count;n++){
         const frame=enc.nextPart();
         if(!wanted||wanted.has(n))frames.push(wrap(id,block,frame));
@@ -101,6 +104,8 @@ async function createSender(blob,name,kind='file',onHash=()=>{},options={}){
       if(!meta.size)return manifestQueue.shift();
       const start=(index-1)*BLOCK_BYTES;
       const raw=Buffer.from(await blob.slice(start,start+BLOCK_BYTES).arrayBuffer());
+      currentHash=meta.integrity?blockHash(id,index,raw):null;
+      if(currentHash)manifestQueue.push(currentHash);
       const bytes=options.compress?packBlock(raw):raw;
       current=encoder(bytes,fragment);sent=0;
       const n=current.fragmentsLength;
@@ -113,19 +118,21 @@ async function createSender(blob,name,kind='file',onHash=()=>{},options={}){
     if(++sent>=limit){
       current=null;parity=null;
       if(++index>countFor(meta.size)){index=1;cycle++;if(options.roundSignals)roundSignals=3}
-    }else if(sent%16===0)manifestQueue=manifestFrames();
+    }else if(sent%16===0){manifestQueue=manifestFrames();if(currentHash)manifestQueue.push(currentHash)}
     return frame;
   }};
 }
 class SegmentReceiver{
-  constructor(){this.reset()}
-  reset(){this.session=null;this.meta=null;this.manifest=new URDecoder();this.blocks=new Map();this.seen=new Map();this.parts=new Map();this.partial=new Map();this.recoveredBytes=0;this.result=null;this.error=null;this.frames=0;this.legacy=null;this.lastBlock=0;this.round=0}
+  constructor({external=false}={}){this.external=external;this.reset()}
+  reset(){this.session=null;this.candidate=null;this.meta=null;this.manifest=new URDecoder();this.manifestFrames=[];this.blocks=new Map();this.evicted=new Map();this.seen=new Map();this.parts=new Map();this.partial=new Map();this.hashes=new Map();this.damaged=new Set();this.recoveredBytes=0;this.result=null;this.error=null;this.frames=0;this.legacy=null;this.lastBlock=0;this.round=0;this.ready=false}
   get totalBytes(){return this.meta?.size??this.result?.size??null}
   get completedBlocks(){return this.parts.size}
   get totalBlocks(){return this.meta?countFor(this.meta.size):null}
   blockStatus(block){
     if(!this.meta||!Number.isSafeInteger(block)||block<1||block>this.totalBlocks)return {state:'invalid'};
     if(this.parts.has(block))return {state:'complete',missing:[]};
+    if(this.damaged.has(block))return {state:'damaged',missing:null};
+    if(this.evicted.has(block))return this.evicted.get(block);
     const decoder=this.blocks.get(block);
     if(!decoder||!decoder.expectedPartCount())return {state:'unseen',missing:null};
     const count=decoder.expectedPartCount(), recovered=new Set(decoder.receivedPartIndexes().map(i=>i+1)),direct=this.seen.get(block);
@@ -137,33 +144,67 @@ class SegmentReceiver{
     const entries=[];
     const add=i=>{
       const state=this.blockStatus(i);
-      if(state.state==='unseen')entries.push([i,'*']);
+      if(state.state==='unseen'||state.state==='damaged')entries.push([i,'*']);
       else if(state.state==='partial'&&state.missing.length)entries.push([i,ranges(state.missing)]);
     };
     if(onlyBlock!=null)add(onlyBlock);
     else{
+      for(const i of this.damaged){add(i);if(entries.length>=REPAIR_BATCH)break}
       for(const i of this.blocks.keys()){
+        if(entries.length>=REPAIR_BATCH)break;
+        if(this.damaged.has(i))continue;
         add(i);if(entries.length>=REPAIR_BATCH)break;
       }
+      for(const i of this.evicted.keys()){if(entries.length>=REPAIR_BATCH)break;add(i)}
       for(let i=1;i<=this.totalBlocks&&entries.length<REPAIR_BATCH;i++){
-        if(!this.parts.has(i)&&!this.blocks.has(i))add(i);
+        if(!this.parts.has(i)&&!this.blocks.has(i)&&!this.damaged.has(i)&&!this.evicted.has(i))add(i);
       }
     }
     if(!entries.length)return null;
     return {code:'QRF1:'+this.session.slice(0,8).toUpperCase()+':'+entries.map(([i,missing])=>i+'/'+missing).join(';'),entries};
   }
   progress(){return this.result?1:this.legacy?this.legacy.progress():this.totalBytes?Math.min(.999,this.recoveredBytes/this.totalBytes):0}
-  restoreBlock(i,data){
+  invalidateBlock(i){
+    if(this.parts.has(i))this.recoveredBytes-=blockSize(this.meta,i);
+    else this.recoveredBytes-=this.partial.get(i)||0;
+    this.parts.delete(i);this.blocks.delete(i);this.evicted.delete(i);this.seen.delete(i);this.partial.delete(i);
+    this.damaged.add(i);this.ready=false;this.result=null;this.lastBlock=i;
+    return 'damaged';
+  }
+  releaseBlock(i,bytes){
+    if(this.external&&bytes&&this.parts.get(i)===bytes)this.parts.set(i,null);
+  }
+  evictDecoders(max=16,keep=this.lastBlock){
+    if(!this.external)return;
+    for(const i of this.blocks.keys()){
+      if(this.blocks.size<=max)break;
+      if(i===keep)continue;
+      const snapshot=this.blockStatus(i);
+      if(snapshot.state==='partial')this.evicted.set(i,snapshot);
+      this.blocks.delete(i);this.seen.delete(i);
+    }
+  }
+  beginHydrate(i){
+    if(!this.evicted.delete(i))return false;
+    this.recoveredBytes-=this.partial.get(i)||0;this.partial.delete(i);return true;
+  }
+  restoreBlock(i,data,expected){
     if(!this.meta||this.parts.has(i)||!Number.isSafeInteger(i)||i<1||i>this.totalBlocks)throw Error('缓存分块无效');
     const bytes=Buffer.from(data);
-    if(bytes.length!==blockSize(this.meta,i))throw Error('缓存分块长度错误');
+    if(expected)this.hashes.set(i,expected);
+    if(bytes.length!==blockSize(this.meta,i)){
+      if(this.meta.integrity)return this.invalidateBlock(i);
+      throw Error('缓存分块长度错误');
+    }
+    if(this.meta.integrity&&(!expected||hash(bytes)!==expected))return this.invalidateBlock(i);
     this.parts.set(i,bytes);this.recoveredBytes+=bytes.length-(this.partial.get(i)||0);
-    this.partial.delete(i);this.blocks.delete(i);this.seen.delete(i);this.lastBlock=i;
+    this.partial.delete(i);this.blocks.delete(i);this.evicted.delete(i);this.seen.delete(i);this.lastBlock=i;
     if(this.parts.size===this.totalBlocks)return this.finish();
     return 'accepted';
   }
   fail(e){this.error=e.message||String(e);return 'error'}
   finish(){
+    if(this.external){this.ready=true;return 'ready'}
     const digest=SHA('sha256'),parts=[];
     for(let i=1;i<=this.totalBlocks;i++){
       const p=this.parts.get(i);if(!p)throw Error('文件分块不完整');
@@ -173,8 +214,16 @@ class SegmentReceiver{
     this.result={...this.meta,parts};return 'complete';
   }
   receive(frame){
-    if(this.result||this.error)return 'finished';
+    if(this.result||this.error||this.ready)return 'finished';
     if(typeof frame!=='string'||frame.length>3500)return 'invalid';
+    const h=/^QRT2HASH:([0-9A-F]{24}):([1-9]\d{0,15}):([0-9A-F]{64})$/i.exec(frame);
+    if(h){
+      const i=Number(h[2]),digest=h[3].toLowerCase();
+      if(!this.meta?.integrity||h[1].toLowerCase()!==this.session||!Number.isSafeInteger(i)||i>this.totalBlocks||this.parts.has(i))return 'ignored';
+      if(this.hashes.get(i)===digest)return 'ignored';
+      if(this.hashes.has(i)){this.hashes.delete(i);return this.invalidateBlock(i)}
+      this.hashes.set(i,digest);return 'hash';
+    }
     const end=/^QRT2END:([0-9A-F]{24}):([1-9]\d{0,9})$/i.exec(frame);
     if(end){
       if(!this.meta||end[1].toLowerCase()!==this.session)return 'ignored';
@@ -200,27 +249,33 @@ class SegmentReceiver{
     if(i===0){
       if(this.meta)return 'ignored';
       try{
+        if(this.candidate!==id){this.candidate=id;this.manifest=new URDecoder();this.manifestFrames=[]}
         if(!this.manifest.receivePart(ur))return 'ignored';
-        this.session=id;this.frames++;
-        if(!this.manifest.isComplete())return 'accepted';
+        this.manifestFrames.push(frame);this.frames++;
+        if(!this.manifest.isComplete())return 'manifest';
         if(!this.manifest.isSuccess())throw Error('文件信息损坏');
         const bytes=this.manifest.resultUR().decodeCBOR();
         if(bytes.length>4096||hash(bytes).slice(0,24)!==id)throw Error('文件信息校验失败');
         const meta=JSON.parse(bytes.toString('utf8'));
         if(meta.v!==2||meta.block!==BLOCK_BYTES||!Number.isSafeInteger(meta.size)||meta.size<0||typeof meta.name!=='string'||!['file','text'].includes(meta.kind)||typeof meta.sha256!=='string'||!/^[a-f0-9]{64}$/.test(meta.sha256))throw Error('文件信息不合法');
         if(meta.codec!==undefined&&meta.codec!=='deflate-block-v1')throw Error('不支持的压缩协议');
+        if(meta.integrity!==undefined&&meta.integrity!=='sha256-block-v1')throw Error('不支持的分块校验协议');
+        this.session=id;this.candidate=null;
         this.meta={...meta,name:safeName(meta.name)};
         return meta.size===0?this.finish():'accepted';
-      }catch(e){return this.manifest.isComplete()?this.fail(e):'invalid'}
+      }catch(e){if(this.meta)return this.fail(e);if(this.manifest.isComplete()){this.candidate=null;this.manifest=new URDecoder();this.manifestFrames=[]}return 'invalid'}
     }
     if(i>this.totalBlocks)return 'invalid';
     if(this.parts.has(i))return 'ignored';
+    if(this.meta.integrity&&!this.hashes.has(i))return 'waiting';
+    if(this.evicted.has(i))return 'rehydrate';
     let decoder=this.blocks.get(i);
     if(!decoder){decoder=new URDecoder();this.blocks.set(i,decoder);this.seen.set(i,new Set())}
     const seen=this.seen.get(i),seq=m[4]||'single';
     if(seen.has(seq))return 'ignored';
     try{
       if(!decoder.receivePart(ur))return 'ignored';
+      this.damaged.delete(i);
       seen.add(seq);
       this.lastBlock=i;
       this.frames++;
@@ -232,14 +287,16 @@ class SegmentReceiver{
         if(encoded.length>size+1)throw Error('数据块长度不正确');
         const bytes=this.meta.codec?unpackBlock(encoded,size):encoded;
         if(bytes.length!==size)throw Error('数据块长度不正确');
+        if(this.meta.integrity&&hash(bytes)!==this.hashes.get(i))return this.invalidateBlock(i);
         this.parts.set(i,bytes);this.blocks.delete(i);this.seen.delete(i);this.partial.delete(i);
         this.recoveredBytes+=size-old;
-        return this.parts.size===this.totalBlocks?this.finish():'accepted';
+        if(this.parts.size!==this.totalBlocks)return 'accepted';
+        try{return this.finish()}catch(e){return this.fail(e)}
       }
       const next=Math.max(old,Math.min(size-1,Math.floor(size*decoder.receivedPartIndexes().length/Math.max(1,decoder.expectedPartCount()))));
       this.partial.set(i,next);this.recoveredBytes+=next-old;
       return 'accepted';
-    }catch(e){return decoder.isComplete()?this.fail(e):'invalid'}
+    }catch(e){return decoder.isComplete()?(this.meta.integrity?this.invalidateBlock(i):this.fail(e)):'invalid'}
   }
 }
 class RateMeter{

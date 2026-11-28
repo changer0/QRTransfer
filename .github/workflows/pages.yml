@@ -22,6 +22,10 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - run: npx playwright install --with-deps chromium webkit
+      - run: node scripts/review-p0.cjs
+      - run: node scripts/review-release.cjs
+      - run: BROWSER=webkit node scripts/review-release.cjs
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

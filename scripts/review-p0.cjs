@@ -51,11 +51,12 @@ async function main(){
     assert.equal(await send.locator('#pause').innerText(),'继续播放');
     console.log('PASS sender state, live fps, fullscreen, first round, wake lock lifecycle');
     const data=Buffer.concat([Buffer.alloc(BLOCK_BYTES,7),crypto.randomBytes(7000)]);
-    const s=await createSender(new Blob([data]),'p0.bin','file',()=>{},{fragment:850,compress:true,roundSignals:true});
+    const s=await createSender(new Blob([data]),'p0.bin','file',()=>{},{fragment:850,compress:true,roundSignals:true,integrity:true});
     const initial=[],wanted=[2,5,6];
     for(let i=0;i<200;i++){
       const f=await s.next();
       if(f.startsWith('QRT2END:')){initial.push(f);break}
+      if(f.startsWith('QRT2HASH:')){initial.push(f);continue}
       const m=/^QRT2:[^:]+:(\d+):UR:BYTES\/(?:(\d+)-(\d+)\/)?/.exec(f);
       if(+m[1]!==2||+m[2]<=+m[3]&&!wanted.includes(+m[2]))initial.push(f);
     }
@@ -81,10 +82,29 @@ async function main(){
     assert.equal(await recv.locator('#pct').innerText(),pct);assert.equal(await recv.locator('#blocks').innerText(),'1 / 2');
     await recv.locator('#quick-repair').click();assert.equal(await recv.locator('#repair-code').inputValue(),code);
     console.log('PASS offline reload preserved completed block, partial frames and exact repair code');
-    const repair=await s.createRepair(code);
+    // Damage a committed block directly in IndexedDB, then reload.
+    await recv.evaluate(()=>new Promise((resolve,reject)=>{
+      const req=indexedDB.open('qrtransfer-resume-v1',1);
+      req.onerror=()=>reject(req.error);
+      req.onsuccess=()=>{
+        const db=req.result,tx=db.transaction('parts','readwrite'),store=tx.objectStore('parts'),get=store.get([1,0]);
+        get.onsuccess=()=>{const value=get.result;value.data[0]^=255;store.put(value)};
+        tx.oncomplete=()=>{db.close();resolve()};tx.onabort=()=>{db.close();reject(tx.error)};
+      };
+    }));
+    await recv.reload();
+    await recv.waitForFunction(()=>document.querySelector('#repair-tip').textContent.includes('异常分块'));
+    assert.equal(await recv.locator('#blocks').innerText(),'0 / 2');
+    await recv.locator('#quick-repair').click();
+    const recoveryCode=await recv.locator('#repair-code').inputValue();
+    assert.ok(recoveryCode.includes('1/*'));assert.ok(recoveryCode.includes('2/2,5-6'));
+    console.log('PASS corrupted IndexedDB block detected, valid partial frames retained');
+    const repair=await s.createRepair(recoveryCode);
     await camera(recv,Array.from({length:repair.count},()=>repair.next()));
     await recv.locator('#resume-scan').click();await recv.locator('#result').waitFor({state:'visible',timeout:20000});
     assert.equal(await recv.locator('#digest').textContent(),crypto.createHash('sha256').update(data).digest('hex'));
+    const download=recv.waitForEvent('download');await recv.locator('#save').click();
+    assert.deepEqual(fs.readFileSync(await(await download).path()),data);
     assert.equal(await recv.locator('#camera-panel').isVisible(),false);
     await recv.waitForFunction(()=>document.querySelector('#resume-state').textContent.includes('进度已保存'));
     await recv.reload();await recv.locator('#result').waitFor({state:'visible'});

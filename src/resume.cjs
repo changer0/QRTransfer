@@ -18,7 +18,10 @@ class ResumeStore{
       try{action(tx.objectStore('parts'))}catch(e){tx.abort();reject(e)}
     });
   }
-  clear(){return this.write(s=>s.clear())}
+  async clear(){
+    await this.write(s=>s.clear());
+    try{const dir=await navigator.storage?.getDirectory?.();if(dir)await dir.removeEntry('qrt-export.tmp')}catch{}
+  }
   saveForSession(session,action){
     if(!session)return Promise.resolve();
     return this.write(s=>{
@@ -31,19 +34,51 @@ class ResumeStore{
     });
   }
   save(frame,receiver){
+    const digest=/^QRT2HASH:[0-9a-f]{24}:(\d+):[0-9a-f]{64}$/i.exec(frame);
+    if(digest)return this.saveForSession(receiver.session,s=>s.put({block:Number(digest[1]),seq:-1,frame}));
     const end=/^QRT2END:[0-9a-f]{24}:(\d+)$/i.exec(frame);
     if(end)return this.saveForSession(receiver.session,s=>s.put({block:0,seq:4294967296,frame}));
     const m=/^QRT2:[0-9a-f]{24}:(\d+):UR:BYTES\/(?:(\d+)-\d+\/)?/i.exec(frame);
     if(!m)return Promise.resolve();
     const block=Number(m[1]),seq=Number(m[2]||1),bytes=receiver.parts.get(block);
-    if(bytes)return this.saveForSession(receiver.session,s=>{
-      s.delete(IDBKeyRange.bound([block,0],[block,4294967296]));
-      s.put({block,seq:0,data:new Uint8Array(bytes)});
-    });
+    if(bytes)return this.saveBlock(block,bytes,receiver);
     return this.saveForSession(receiver.session,s=>{
-      if(block===0){s.put({block,seq,frame});return}
+      if(block===0){
+        for(const value of receiver.manifestFrames){
+          const seq=Number(/UR:BYTES\/(\d+)-/i.exec(value)?.[1]||1);
+          s.put({block,seq,frame:value});
+        }
+        return;
+      }
       const complete=s.get([block,0]);
       complete.onsuccess=()=>{if(!complete.result?.data)s.put({block,seq,frame})};
+    });
+  }
+  async saveBlock(block,bytes,receiver){
+    const expected=receiver.hashes.get(block);
+    await this.saveForSession(receiver.session,s=>{
+      s.delete(IDBKeyRange.bound([block,-1],[block,4294967296]));
+      s.put({block,seq:0,data:new Uint8Array(bytes),expected});
+    });
+    receiver.releaseBlock(block,bytes);
+  }
+  discardBlock(block,receiver){
+    const expected=receiver.hashes.get(block);
+    return this.saveForSession(receiver.session,s=>{
+      s.delete(IDBKeyRange.bound([block,-1],[block,4294967296]));
+      if(expected)s.put({block,seq:-1,frame:'QRT2HASH:'+receiver.session+':'+block+':'+expected});
+    });
+  }
+  readBlock(block){
+    return new Promise((resolve,reject)=>{
+      const tx=this.db.transaction('parts','readonly'),req=tx.objectStore('parts').get([block,0]);
+      req.onsuccess=()=>resolve(req.result||null);req.onerror=()=>reject(req.error);
+    });
+  }
+  readFrames(block){
+    return new Promise((resolve,reject)=>{
+      const tx=this.db.transaction('parts','readonly'),req=tx.objectStore('parts').getAll(IDBKeyRange.bound([block,-1],[block,4294967296]));
+      req.onsuccess=()=>resolve(req.result.map(item=>item.frame).filter(Boolean));req.onerror=()=>reject(req.error);
     });
   }
   restore(receiver){
@@ -55,16 +90,17 @@ class ResumeStore{
         try{
           const item=cursor.value;
           if(item.block===-1){owner=item.session;cursor.continue();return}
-          if(item.data)receiver.restoreBlock(item.block,item.data);
+          if(item.data){receiver.restoreBlock(item.block,item.data,item.expected);receiver.releaseBlock(item.block,receiver.parts.get(item.block))}
           else {
             const state=receiver.receive(item.frame);
             if(state==='invalid'||state==='other'||state==='waiting')throw Error('缓存帧无效或会话不一致');
           }
           if(receiver.error)throw Error(receiver.error);
+          receiver.evictDecoders(16,item.block);
           count++;cursor.continue();
         }catch(e){failure=e;tx.abort()}
       };
-      tx.oncomplete=()=>owner&&owner!==receiver.session?reject(Error('缓存会话不一致')):resolve(count);tx.onabort=()=>reject(failure||tx.error||Error('缓存读取中断'));tx.onerror=()=>{};
+      tx.oncomplete=()=>owner&&receiver.session&&owner!==receiver.session?reject(Error('缓存会话不一致')):resolve(count);tx.onabort=()=>reject(failure||tx.error||Error('缓存读取中断'));tx.onerror=()=>{};
     });
   }
 }
